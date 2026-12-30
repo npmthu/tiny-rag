@@ -9,9 +9,9 @@ from pathlib import Path
 from urllib.request import urlopen
 
 from bs4 import BeautifulSoup
-from markdownify import markdownify
 from google import genai
 from google.genai import types
+from markdownify import markdownify
 
 ID = "360051014713"
 API = f"https://support.optisigns.com/api/v2/help_center/en-us/articles/{ID}.json"
@@ -68,8 +68,8 @@ def prepare():
     for i, chunk in enumerate(chunks):
         path = folder / f"youtube-{ID}-{i:02}.md"
         path.write_text(chunk, encoding="utf-8")
-        parts[path] = dict(article_id=ID, index_fingerprint=fingerprint,
-                           chunk_index=str(i), chunk_count=str(len(chunks)), chunk_hash=digest(chunk))
+        parts[path] = {"article_id": ID, "index_fingerprint": fingerprint,
+                       "chunk_index": str(i), "chunk_count": str(len(chunks)), "chunk_hash": digest(chunk)}
     print(article["title"], url, sep="\n")
     print(f"1 article, {len(parts)} Markdown files. Words per file:", [len(c.split()) for c in chunks])
     return url, fingerprint, parts
