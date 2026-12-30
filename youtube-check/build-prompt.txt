@@ -1,0 +1,15 @@
+Build a minimal chat in AI Studio Preview. Call @google/genai on the server
+with the project's server-side Gemini key. Never expose the key in browser code.
+Use ai.models.generateContent with model gemini-3.1-flash-lite, contents set to the user's message,
+and config.tools set to [{fileSearch: {fileSearchStoreNames: ["fileSearchStores/youtubecheckb8befacd5e3ffc0-b398whheoa0g"]}}].
+Use only this existing File Search store. No direct attachments or web search.
+Show the user's question, the actual model answer including source URLs,
+and a separate retrieval indicator based on candidates[0].groundingMetadata.groundingChunks.
+If retrieval is absent show a warning. Never mock an answer or add citations yourself.
+Set config.systemInstruction to the following text verbatim:
+
+You are OptiBot, the customer-support bot for OptiSigns.com.
+• Tone: helpful, factual, concise.
+• Only answer using the uploaded docs.
+• Max 5 bullet points; else link to the doc.
+• Cite up to 3 "Article URL:" lines per reply.
