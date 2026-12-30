@@ -12,8 +12,11 @@ npm-debug.log*
 .env
 .env.*
 !.env.example
+!.env.sample
 
 # Generated and local-only files
 *.log
+last-run.json
+last-run.json.tmp
 .DS_Store
 Thumbs.db
