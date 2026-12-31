@@ -47,6 +47,15 @@ case "$1" in
   compose)
     if [[ "$*" == *" config "* ]]; then exit "${CONFIG_EXIT:-0}"; fi
     [[ "$*" == *" run --rm "* ]]
+    if [[ "$*" == *"--entrypoint python"* ]]; then
+        grep -q 'network_mode: none'
+        exit 0
+    fi
+    if [[ "$*" == *"--dry-run"* ]]; then
+        [[ "$*" == *"--workdir /tmp"*"/tmp/articles:ro"* ]]
+        cat fixture.json
+        exit "${APP_EXIT:-0}"
+    fi
     if [[ -f fixture.json ]]; then cp fixture.json artifacts/last-run.json; fi
     exit "${APP_EXIT:-0}" ;;
   *) exit 88 ;;
@@ -134,11 +143,36 @@ def test_wrapper_preserves_exit_code_and_publishes_safe_json(install, tmp_path, 
     assert json.loads(result.stdout.splitlines()[1])["status"] == report["status"]
 
 
-def test_dry_run_and_startup_failure_cannot_republish_old_report(install, tmp_path):
+def test_preflight_checks_compose_without_ingestion_or_publication(install, tmp_path):
+    assert install("run-sync.sh", "--check", CONFIG_EXIT="1").returncode == 1
+    assert "run --rm" not in (tmp_path / "commands").read_text()
+    assert install("run-sync.sh", "--check").returncode == 0
+    assert "--entrypoint python" in (tmp_path / "commands").read_text()
+    assert not (tmp_path / "public/last-run.json").exists()
+    assert not (tmp_path / "artifacts/logs/last-run.log").exists()
+
+
+@pytest.mark.parametrize("code", [0, 1])
+def test_preview_displays_plan_and_preserves_production_files(install, tmp_path, code):
+    files = (
+        "public/last-run.json",
+        "artifacts/last-run.json",
+        "artifacts/logs/last-run.log",
+    )
+    for name in files:
+        (tmp_path / name).write_text("prior run")
+    preview = {"dry_run": True, "planned_uploads": 0}
+    (tmp_path / "fixture.json").write_text(json.dumps(preview))
+    result = install("run-sync.sh", "--dry-run", APP_EXIT=str(code))
+    assert result.returncode == code
+    assert json.loads(result.stdout) == preview
+    assert all((tmp_path / name).read_text() == "prior run" for name in files)
+
+
+def test_startup_failure_cannot_republish_old_report(install, tmp_path):
     public = tmp_path / "public/last-run.json"
     public.write_text("unchanged")
     (tmp_path / "artifacts/last-run.json").write_text(json.dumps(sample_report()))
-    assert install("run-sync.sh", "--dry-run").returncode == 0
     assert install("run-sync.sh", APP_EXIT="125").returncode == 125
     assert public.read_text() == "unchanged"
 

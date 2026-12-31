@@ -22,3 +22,33 @@ result = json.load(sys.stdin)
 assert result["status"] == "incomplete" and result["error"] == "missing_api_key"
 ' <<<"$report"
 echo 'Offline image checks passed'
+
+# Rehearse the VPS wrapper in a private, disposable installation. Only its
+# empty bind mount needs to be writable by container UID 10001.
+stage=$(mktemp -d)
+trap 'rm -rf -- "$stage"' EXIT
+mkdir "$stage"/{public,state}
+install -d -m 0777 "$stage"/artifacts{,/articles,/logs}
+cp deploy/run-sync.sh "$stage/"
+sed -e 's/^name: knowledge-sync$/name: knowledge-sync-smoke-'"$$"'/' \
+    -e '/^  sync:$/a\    network_mode: none' \
+    -e '/create_host_path: false/a\          selinux: Z' compose.yaml >"$stage/compose.yaml"
+printf 'SYNC_IMAGE=%s\n' "$image" >"$stage/state/current.env"
+printf 'API_KEY=offline-test\nARTICLE_LIMIT=all\n' >"$stage/runtime.env"
+printf 'prior run\n' >"$stage/artifacts/last-run.json"
+ready=$(bash "$stage/run-sync.sh" --check)
+python3 -c 'import json, sys; assert json.load(sys.stdin)["scope"] == "all"' <<<"$ready"
+
+# Force a local validation failure before any discovery or SDK initialization.
+printf 'API_KEY=\n' >"$stage/runtime.env"
+status=0
+preview=$(bash "$stage/run-sync.sh" --dry-run) || status=$?
+[[ $status == 1 ]]
+python3 -c '
+import json, sys
+result = json.load(sys.stdin)
+assert result["dry_run"] and result["error"] == "missing_api_key"
+' <<<"$preview"
+grep -qx 'prior run' "$stage/artifacts/last-run.json"
+[[ ! -e "$stage/public/last-run.json" ]]
+echo 'Offline Compose checks passed'
