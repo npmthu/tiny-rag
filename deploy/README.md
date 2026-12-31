@@ -11,11 +11,12 @@ and VPS runs because the host lock coordinates jobs on one machine only.
 ```bash
 docker build -t knowledge-sync:local .
 bash tests/check-image.sh knowledge-sync:local
-SYNC_IMAGE=knowledge-sync:local docker compose --env-file /dev/null -f compose.yaml config --quiet --no-env-resolution
 ```
 
-The smoke test uses disabled networking and no real credentials. It also
-checks the Compose wrapper in a disposable directory. The image starts
+CI validates a copy of `compose.yaml` with an empty `runtime.env` in the
+runner's temporary directory. The smoke test checks the Compose wrapper with
+networking disabled and disposable settings. Both leave the real VPS file
+untouched. The image starts
 `main.py` once. Its working directory is `/data`, writable by UID and GID 10001.
 For a **live** standalone run on a configured host, Docker accepts
 `docker run --rm -e API_KEY=... knowledge-sync:local`. Prefer

@@ -22,13 +22,18 @@ jobs:
       - run: ruff check .
       - run: ruff format --check .
       - run: python -m pytest -q
-      - name: Check deployment files
-        env:
-          SYNC_IMAGE: knowledge-sync:ci
+      - name: Check shell scripts and systemd units
         run: |
           shellcheck deploy/*.sh tests/check-image.sh
           systemd-analyze verify deploy/knowledge-sync.{service,timer}
-          docker compose --env-file /dev/null -f compose.yaml config --quiet --no-env-resolution
+      - name: Validate Compose without production credentials
+        env:
+          SYNC_IMAGE: knowledge-sync:ci
+        run: |
+          stage=$(mktemp -d "$RUNNER_TEMP/compose-check.XXXXXX")
+          cp compose.yaml "$stage/"
+          touch "$stage/runtime.env"
+          docker compose --env-file /dev/null -f "$stage/compose.yaml" config --quiet
       - name: Build and test the image offline
         run: |
           docker build --tag knowledge-sync:ci .
