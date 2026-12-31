@@ -1,0 +1,11 @@
+[Unit]
+Description=Run knowledge sync daily at 01:17 in Ho Chi Minh City
+
+[Timer]
+OnCalendar=*-*-* 01:17:00 Asia/Ho_Chi_Minh
+AccuracySec=1s
+Persistent=true
+Unit=knowledge-sync.service
+
+[Install]
+WantedBy=timers.target

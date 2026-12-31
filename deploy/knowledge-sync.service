@@ -1,0 +1,20 @@
+[Unit]
+Description=Synchronize OptiSigns articles with Gemini File Search
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=knowledge-sync
+Group=knowledge-sync
+SupplementaryGroups=docker
+WorkingDirectory=/opt/knowledge-sync
+ExecStart=/usr/bin/bash /opt/knowledge-sync/run-sync.sh
+TimeoutStartSec=4h
+TimeoutStopSec=60s
+UMask=0077
+NoNewPrivileges=true
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=knowledge-sync
