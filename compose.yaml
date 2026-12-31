@@ -1,0 +1,20 @@
+name: knowledge-sync
+services:
+  sync:
+    image: ${SYNC_IMAGE:?Select a release first}
+    pull_policy: never
+    restart: "no"
+    env_file:
+      - ./runtime.env
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,mode=1777
+    volumes:
+      - type: bind
+        source: ./artifacts
+        target: /data
+        bind:
+          create_host_path: false

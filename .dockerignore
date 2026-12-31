@@ -1,0 +1,11 @@
+# Default deny, including .env*, .git, virtualenvs, articles, chunks and logs.
+**
+!requirements.txt
+!main.py
+!scraper.py
+!normalization.py
+!chunker.py
+!metadata.py
+!sync.py
+!gemini_store.py
+!executor.py

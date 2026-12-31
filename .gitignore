@@ -13,6 +13,10 @@ npm-debug.log*
 .env.*
 !.env.example
 !.env.sample
+runtime.env
+artifacts/
+state/
+/public/
 
 # Generated and local-only files
 *.log
