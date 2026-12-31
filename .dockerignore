@@ -9,3 +9,4 @@
 !sync.py
 !gemini_store.py
 !executor.py
+!diagnostics.py

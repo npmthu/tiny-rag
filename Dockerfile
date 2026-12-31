@@ -11,7 +11,7 @@ RUN python -m pip install --no-cache-dir --disable-pip-version-check -r requirem
 RUN groupadd --gid 10001 syncapp \
     && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /data --shell /usr/sbin/nologin syncapp \
     && install -d -o 10001 -g 10001 -m 0700 /data /data/articles /data/logs
-COPY main.py scraper.py normalization.py chunker.py metadata.py sync.py gemini_store.py executor.py ./
+COPY main.py scraper.py normalization.py chunker.py metadata.py sync.py gemini_store.py executor.py diagnostics.py ./
 
 USER 10001:10001
 WORKDIR /data
