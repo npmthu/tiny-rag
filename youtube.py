@@ -33,7 +33,9 @@ def prepare():
     with urlopen(API, timeout=30) as response:
         article = json.load(response)["article"]
     url = article["html_url"]
-    if str(article["id"]) != ID or not url.startswith(f"https://support.optisigns.com/hc/en-us/articles/{ID}"):
+    if str(article["id"]) != ID or not url.startswith(
+        f"https://support.optisigns.com/hc/en-us/articles/{ID}"
+    ):
         raise ValueError("Unexpected article. Check the public Zendesk URL.")
     soup = BeautifulSoup(article["body"], "html.parser")
     for tag in soup.select("script,style,nav,iframe"):
@@ -48,7 +50,11 @@ def prepare():
     # Pack sections in order, splitting an oversized section at paragraph boundaries.
     chunks, current = [], ""
     for section in re.split(r"(?m)(?=^#{2,3} )", body):
-        blocks = [section] if len((header + section).split()) < 450 else section.split("\n\n")
+        blocks = (
+            [section]
+            if len((header + section).split()) < 450
+            else section.split("\n\n")
+        )
         for block in blocks:
             block = block.strip()
             if not block:
@@ -68,10 +74,18 @@ def prepare():
     for i, chunk in enumerate(chunks):
         path = folder / f"youtube-{ID}-{i:02}.md"
         path.write_text(chunk, encoding="utf-8")
-        parts[path] = {"article_id": ID, "index_fingerprint": fingerprint,
-                       "chunk_index": str(i), "chunk_count": str(len(chunks)), "chunk_hash": digest(chunk)}
+        parts[path] = {
+            "article_id": ID,
+            "index_fingerprint": fingerprint,
+            "chunk_index": str(i),
+            "chunk_count": str(len(chunks)),
+            "chunk_hash": digest(chunk),
+        }
     print(article["title"], url, sep="\n")
-    print(f"1 article, {len(parts)} Markdown files. Words per file:", [len(c.split()) for c in chunks])
+    print(
+        f"1 article, {len(parts)} Markdown files. Words per file:",
+        [len(c.split()) for c in chunks],
+    )
     return url, fingerprint, parts
 
 
@@ -81,7 +95,9 @@ def inventory(stores, name, parts):
         fields = {m.key: m.string_value for m in doc.custom_metadata or []}
         match = next((p for p, expected in parts.items() if expected == fields), None)
         if not match or match in found:
-            raise RuntimeError("Unexpected, duplicate or missing metadata in this test store. Inspect it before retrying.")
+            raise RuntimeError(
+                "Unexpected, duplicate or missing metadata in this test store. Inspect it before retrying."
+            )
         if doc.state == types.DocumentState.STATE_FAILED:
             raise RuntimeError(f"Indexing failed for {doc.name}")
         found[match] = doc.state == types.DocumentState.STATE_ACTIVE
@@ -93,7 +109,9 @@ def index(client, fingerprint, parts):
     label = "youtube-check-" + fingerprint[:16]
     existing = [s for s in stores.list() if s.display_name == label]
     if len(existing) > 1:
-        raise RuntimeError("Multiple matching test stores. Inspect them before continuing.")
+        raise RuntimeError(
+            "Multiple matching test stores. Inspect them before continuing."
+        )
     store = existing[0] if existing else stores.create(config={"display_name": label})
     name = store.name
     print("Store:", name, flush=True)
@@ -103,16 +121,28 @@ def index(client, fingerprint, parts):
             continue
         print("Uploading", path.name, flush=True)
         op = stores.upload_to_file_search_store(
-            file_search_store_name=name, file=str(path),
+            file_search_store_name=name,
+            file=str(path),
             config=types.UploadToFileSearchStoreConfig(
-                display_name=path.name, mime_type="text/markdown",
-                custom_metadata=[{"key": k, "string_value": v} for k, v in fields.items()],
-                chunking_config={"white_space_config": {
-                    "max_tokens_per_chunk": 512, "max_overlap_tokens": 0}}))
+                display_name=path.name,
+                mime_type="text/markdown",
+                custom_metadata=[
+                    {"key": k, "string_value": v} for k, v in fields.items()
+                ],
+                chunking_config={
+                    "white_space_config": {
+                        "max_tokens_per_chunk": 512,
+                        "max_overlap_tokens": 0,
+                    }
+                },
+            ),
+        )
         deadline = time.monotonic() + 180
         while not op.done:
             if time.monotonic() > deadline:
-                raise TimeoutError("Upload pending. Wait and inspect the store before retrying.")
+                raise TimeoutError(
+                    "Upload pending. Wait and inspect the store before retrying."
+                )
             time.sleep(3)
             op = client.operations.get(op)
         if op.error:
@@ -121,10 +151,14 @@ def index(client, fingerprint, parts):
     while True:
         found = inventory(stores, name, parts)
         if len(found) == len(parts) and all(found.values()):
-            print(f"Metadata verified. Active files: {len(found)}. Estimated embedded chunks: {len(found)}.")
+            print(
+                f"Metadata verified. Active files: {len(found)}. Estimated embedded chunks: {len(found)}."
+            )
             return name
         if time.monotonic() > deadline:
-            raise TimeoutError("Some files are missing or still pending. Recheck later.")
+            raise TimeoutError(
+                "Some files are missing or still pending. Recheck later."
+            )
         time.sleep(3)
 
 
@@ -132,19 +166,38 @@ def ask(client, name, url):
     # Only the question and the required prompt go to the model. The answer and
     # expected URL are not supplied in the query.
     result = client.models.generate_content(
-        model=MODEL, contents=QUESTION,
+        model=MODEL,
+        contents=QUESTION,
         config=types.GenerateContentConfig(
             system_instruction=PROMPT,
-            tools=[types.Tool(file_search=types.FileSearch(file_search_store_names=[name]))]))
+            tools=[
+                types.Tool(file_search=types.FileSearch(file_search_store_names=[name]))
+            ],
+        ),
+    )
     answer = result.text or ""
     print("\n" + QUESTION + "\n" + answer)
     meta = result.candidates[0].grounding_metadata if result.candidates else None
-    refs = [g.retrieved_context for g in (meta.grounding_chunks or []) if g.retrieved_context] if meta else []
+    refs = (
+        [
+            g.retrieved_context
+            for g in (meta.grounding_chunks or [])
+            if g.retrieved_context
+        ]
+        if meta
+        else []
+    )
     print("Retrieved contexts:", len(refs))
     print("Source titles:", [r.title for r in refs])
-    if not refs or not any("Article URL:" in line and url in line for line in answer.splitlines()):
-        raise SystemExit("Review required. Missing retrieval evidence or exact cited URL. Do not submit yet.")
-    print("Retrieval and citation checks passed. Verify the steps manually in AI Studio.")
+    if not refs or not any(
+        "Article URL:" in line and url in line for line in answer.splitlines()
+    ):
+        raise SystemExit(
+            "Review required. Missing retrieval evidence or exact cited URL. Do not submit yet."
+        )
+    print(
+        "Retrieval and citation checks passed. Verify the steps manually in AI Studio."
+    )
 
 
 def main():
@@ -154,7 +207,11 @@ def main():
     url, fingerprint, parts = prepare()
     if args.fetch_only:
         return
-    key = (os.getenv("API_KEY") or os.getenv("GEMINI_API_KEY") or getpass("Gemini API key (hidden): ")).strip()
+    key = (
+        os.getenv("API_KEY")
+        or os.getenv("GEMINI_API_KEY")
+        or getpass("Gemini API key (hidden): ")
+    ).strip()
     if not key:
         raise SystemExit("No key supplied.")
     with genai.Client(api_key=key) as client:
