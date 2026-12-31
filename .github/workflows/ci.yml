@@ -1,0 +1,35 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: python -m pip install -r requirements-dev.txt
+      - run: ruff check .
+      - run: ruff format --check .
+      - run: python -m pytest -q
+      - name: Check deployment files
+        env:
+          SYNC_IMAGE: knowledge-sync:ci
+        run: |
+          shellcheck deploy/*.sh tests/check-image.sh
+          systemd-analyze verify deploy/knowledge-sync.{service,timer}
+          docker compose --env-file /dev/null -f compose.yaml config --quiet --no-env-resolution
+      - name: Build and test the image offline
+        run: |
+          docker build --tag knowledge-sync:ci .
+          bash tests/check-image.sh knowledge-sync:ci
