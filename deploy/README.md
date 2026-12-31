@@ -1,8 +1,10 @@
 # Knowledge sync on Ubuntu
 
 Deployment selects an image for the **next** run. It does not start ingestion or
-enable systemd. Finish the initial local sync before starting a VPS run. The lock
-coordinates jobs on one host only.
+enable systemd. Use the same Gemini project as the completed local ingestion.
+The existing store is sufficient for recovery on a fresh VPS. There is no
+article cache or synchronization database to transfer. Avoid concurrent local
+and VPS runs because the host lock coordinates jobs on one machine only.
 
 ## Build and check locally
 
@@ -12,7 +14,8 @@ bash tests/check-image.sh knowledge-sync:local
 SYNC_IMAGE=knowledge-sync:local docker compose --env-file /dev/null -f compose.yaml config --quiet --no-env-resolution
 ```
 
-The smoke test uses disabled networking and no credentials. The image starts
+The smoke test uses disabled networking and no real credentials. It also
+checks the Compose wrapper in a disposable directory. The image starts
 `main.py` once. Its working directory is `/data`, writable by UID and GID 10001.
 For a **live** standalone run on a configured host, Docker accepts
 `docker run --rm -e API_KEY=... knowledge-sync:local`. Prefer
@@ -100,6 +103,12 @@ repository's automatic `GITHUB_TOKEN` to write its GHCR package. Link the
 repository or grant it Actions access if the package already exists.
 Keep Gemini credentials out of GitHub and the Docker build.
 
+**First release.** Check `git branch -vv` and the repository's default branch
+in GitHub. A push to `master` runs CI only. The deployment workflow must be
+present on the GitHub default branch. Establish `main` as the protected
+production branch and merge the reviewed changes there for the first release.
+Include `diagnostics.py`, which the image imports at startup.
+
 CI runs on pushes and pull requests. A [successful CI run](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_run)
 for a same-repository push to `main` publishes `ghcr.io/owner/repo:<full-commit-sha>`.
 The SSH job checks that the commit is still current. It sends only the commit
@@ -131,22 +140,38 @@ TimeoutStartSec=6h
 
 ## Run and inspect
 
-After a release is selected and the local job has finished, validate the
-installation without exposing the resolved environment.
+After selecting a release, validate the actual image, environment and mounted
+directories offline. The check runs Python with networking disabled, tests
+non-root writes with temporary files and prints the scope. It never invokes
+`main.py` or writes a run report.
 
 ```bash
 cd /opt/knowledge-sync
 sudo -u knowledge-sync -H cat state/current.env
-sudo -u knowledge-sync -H docker compose --env-file state/current.env -f compose.yaml config --quiet
+sudo -u knowledge-sync -H ./run-sync.sh --check
 ```
 
-The next commands are **live operations** for later. The optional preview
-reads the remote inventory and uses API requests. It leaves the public report
-unchanged. Direct wrapper calls take the same lock but run outside systemd's
-timeout. Use the service for a timed manual synchronization.
+Expect `runtime_ready` with scope `all` for production. A limited scope
+indicates the pilot setting. This checks key presence only.
+
+The **live preview** below makes read requests to Gemini and prints its JSON
+plan. It writes its temporary report to tmpfs and reads the article cache
+through a read-only mount. The last private and public reports are preserved.
+Direct wrapper calls take the same lock but run outside systemd's timeout.
 
 ```bash
 sudo -u knowledge-sync -H ./run-sync.sh --dry-run
+```
+
+With the original source content, expect 404 skips, 1,309 application chunks
+and zero planned uploads or cleanup candidates. New or changed articles can
+alter this plan. If the preview proposes uploading the entire corpus, verify
+the project and dedicated store before proceeding. A live run can create a
+store if the configured project has no matching store.
+
+For a **live synchronization** after reviewing the plan, use the timed service.
+
+```bash
 sudo systemctl start --no-block knowledge-sync.service
 sudo journalctl -fu knowledge-sync.service -o cat
 ```
@@ -161,9 +186,21 @@ cat /opt/knowledge-sync/public/last-run.json
 
 The wrapper uses a nonblocking host lock and exits 75 if busy. Compose passes
 through the application exit code. A publication failure also fails an otherwise
-successful run. Journald records start, the compact JSON summary and exit code
-for completed runs. The app produces its summary at completion. Private files
-remain in `artifacts/`, including the cache, original JSON and `logs/last-run.log`.
+successful run. Journald records start, batch progress, the compact JSON summary
+and exit code. Locally, watch stderr for JSON events. Stdout and the public
+report keep their existing formats.
+
+Each `batch_progress` event counts completed indexing operations. Verification
+against the refreshed ACTIVE inventory happens later. Remaining work includes
+unconfirmed and unattempted uploads. Throughput and UTC completion estimates
+cover the upload phase only. A stopped batch has no ETA. On errors, private
+events include the exception type and available status, operation and timing
+fields. Retry counts cover application attempts beyond the first. An
+`inventory_observation` shows what the final inventory contained for an
+attempted upload that could not be verified.
+
+Private files remain in `artifacts/`, including the cache, original JSON and
+`logs/last-run.log`.
 If startup fails, the report is malformed or a run is killed, check the public
 timestamp for staleness and inspect the journal before retrying.
 
