@@ -10,6 +10,7 @@ from google.genai.pagers import Pager
 
 import main
 from gemini_store import STORE_LABEL
+from scraper import YOUTUBE_ARTICLE_ID
 
 STORE = "fileSearchStores/pilot"
 URL = "https://support.optisigns.com/hc/en-us/articles/"
@@ -28,14 +29,26 @@ def article(number):
 def pilot(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("API_KEY", "synthetic-secret")
+    monkeypatch.delenv("ARTICLE_LIMIT", raising=False)
     records = [article(i) for i in range(1, 36)]
+    records.append(article(YOUTUBE_ARTICLE_ID))
 
     def zendesk(request):
         if request.url.path.endswith("/articles.json"):
-            assert request.url.params["per_page"] == "30"
-            return httpx.Response(200, json={"articles": records, "next_page": None})
+            # Serve short pages so that the pinned article starts on the last page.
+            page = int(request.url.params.get("page", 1))
+            end = page * 15
+            following = (
+                str(request.url.copy_set_param("page", page + 1))
+                if end < len(records)
+                else None
+            )
+            return httpx.Response(
+                200, json={"articles": records[end - 15 : end], "next_page": following}
+            )
         number = int(request.url.path.split("/")[-1].split(".")[0])
-        return httpx.Response(200, json={"article": records[number - 1]})
+        match = next((record for record in records if record["id"] == number), None)
+        return httpx.Response(200 if match else 404, json={"article": match})
 
     http = httpx.Client
     monkeypatch.setattr(
@@ -92,19 +105,33 @@ def pilot(tmp_path, monkeypatch):
 
 
 def test_limited_pilot_paginates_and_preserves_out_of_scope_documents(pilot):
-    _, stores, remote = pilot
+    records, stores, remote = pilot
     assert main.main(["--article-id", "35"]) == 0
+    original = remote[0]
     stores.reset_mock()
-    assert main.main(["--limit", "30"]) == 0
+    assert main.main([]) == 0
     report = json.loads(main.REPORT.read_text())
-    assert report["articles_discovered"] == report["added"] == 30
+    assert (
+        report["article_limit"]
+        == report["articles_discovered"]
+        == report["added"]
+        == 30
+    )
+    assert report["planned_articles"]["PRESERVE"] == 1
     assert (
         report["files_indexed_this_run"]
         == report["estimated_embedded_chunks_this_run"]
         == 30
     )
     assert len(remote) == 31 and stores.documents.list.call_count == 2
-    assert not (main.CACHE / "31.md").exists()
+    assert {int(p.stem) for p in main.CACHE.glob("*.md")} == {
+        *range(1, 30),
+        35,
+        YOUTUBE_ARTICLE_ID,
+    }
+    assert remote[0] == original
+    stores.documents.delete.assert_not_called()
+    records.reverse()
     stores.reset_mock()
     assert main.main(["--limit", "30"]) == 0
     assert json.loads(main.REPORT.read_text())["skipped"] == 30
@@ -112,6 +139,89 @@ def test_limited_pilot_paginates_and_preserves_out_of_scope_documents(pilot):
     stores.upload_to_file_search_store.assert_not_called()
     stores.documents.delete.assert_not_called()
     stores.create.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "env, args, expected, limit",
+    [
+        (None, [], 30, 30),
+        ("7", [], 7, 7),
+        ("7", ["--limit", "2"], 2, 2),
+        ("invalid", ["--limit", "1"], 1, 1),
+        ("1", ["--all"], 36, None),
+        ("all", [], 36, None),
+        ("all", ["--limit", "50"], 36, 50),
+        ("1", ["--article-id", "35"], 1, 1),
+    ],
+)
+def test_scope_precedence_in_dry_run(pilot, monkeypatch, env, args, expected, limit):
+    _, stores, remote = pilot
+    if env is not None:
+        monkeypatch.setenv("ARTICLE_LIMIT", env)
+    assert main.main(["--dry-run", *args]) == 0
+    report = json.loads(main.REPORT.read_text())
+    assert report["article_limit"] == limit
+    assert report["articles_discovered"] == report["planned_uploads"] == expected
+    assert not remote and not main.CACHE.exists()
+    stores.create.assert_not_called()
+    stores.upload_to_file_search_store.assert_not_called()
+    stores.documents.delete.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "env, args",
+    [
+        ("-1", []),
+        ("invalid", []),
+        ("0", []),
+        ("all", ["--limit", "0"]),
+        ("3", ["--all", "--limit", "3"]),
+        ("5", ["--limit", "3", "--article-id", "1"]),
+    ],
+)
+def test_invalid_scope_stops_before_discovery(pilot, monkeypatch, env, args):
+    _, stores, _ = pilot
+    monkeypatch.setenv("ARTICLE_LIMIT", env)
+    with pytest.raises(SystemExit) as error:
+        main.main(args)
+    assert error.value.code == 2
+    stores.list.assert_not_called()
+
+
+def test_narrowing_full_sync_to_youtube_preserves_excluded_duplicates(pilot):
+    records, stores, remote = pilot
+    assert main.main(["--all"]) == 0
+    assert len(remote) == len(records)
+    excluded = next(
+        doc
+        for doc in remote
+        if any(
+            m.key == "article_id" and m.string_value == "1" for m in doc.custom_metadata
+        )
+    )
+    remote.append(excluded.model_copy(update={"name": f"{STORE}/documents/duplicate"}))
+    records[0]["body"] = "<p>Changed outside scope.</p>"
+    original = list(remote)
+    stores.reset_mock()
+    assert main.main(["--limit", "1"]) == 0
+    report = json.loads(main.REPORT.read_text())
+    assert report["planned_articles"] == {"PRESERVE": 35, "SKIP": 1}
+    assert report["cleanup_pending"] == 0 and remote == original
+    stores.upload_to_file_search_store.assert_not_called()
+    stores.documents.delete.assert_not_called()
+
+
+def test_unavailable_youtube_reports_failure_without_substituting_another_article(
+    pilot,
+):
+    records, stores, remote = pilot
+    records.pop()
+    assert main.main(["--limit", "1"]) == 1
+    report = json.loads(main.REPORT.read_text())
+    assert report["failed_scrapes"] == report["deferred"] == 1
+    assert not remote
+    stores.upload_to_file_search_store.assert_not_called()
+    stores.documents.delete.assert_not_called()
 
 
 def test_single_preview_leaves_cache_and_store_untouched(pilot):

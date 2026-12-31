@@ -15,40 +15,15 @@ import httpx
 from chunker import InvalidArticle, chunk_file
 from executor import RunReport, execute_sync
 from gemini_store import make_client
-from scraper import (
-    API_URL,
-    MIN_ARTICLES,
-    ScrapeOutcome,
-    ScrapeStatus,
-    get,
-    save,
-    scrape,
-)
+from scraper import MIN_ARTICLES, ScrapeStatus, scrape, scrape_one
 from sync import LocalArticle
 
 CACHE = Path("articles")
 REPORT = Path("last-run.json")
 
 
-def _single(client: httpx.Client, directory: Path, article_id: int) -> ScrapeOutcome:
-    url = f"{API_URL.rsplit('/', 1)[0]}/articles/{article_id}.json"
-    try:
-        record = get(client, url).json()["article"]
-        if (
-            record.get("id") == article_id
-            and not record.get("draft")
-            and record.get("locale", "en-us").lower() == "en-us"
-        ):
-            return save(record, directory, client)
-    except (httpx.HTTPError, RuntimeError, ValueError, KeyError):
-        pass
-    return ScrapeOutcome(
-        article_id, url, ScrapeStatus.FAILED, error="article refresh failed"
-    )
-
-
 def prepare_articles(
-    article_id: int | None, *, dry_run: bool, limit: int | None = None
+    article_id: int | None, *, dry_run: bool, limit: int | None = MIN_ARTICLES
 ) -> list[LocalArticle]:
     articles = []
     with (
@@ -62,7 +37,7 @@ def prepare_articles(
             for path in CACHE.glob(f"{article_id}.md" if article_id else "*.md"):
                 shutil.copyfile(path, directory / path.name)
         outcomes = (
-            [_single(client, directory, article_id)]
+            [scrape_one(client, directory, article_id)]
             if article_id is not None
             else scrape(directory, client, limit=limit)
         )
@@ -88,11 +63,28 @@ def main(argv: list[str] | None = None) -> int:
         "--article-id", type=int, help="Refresh only this Zendesk article"
     )
     scope.add_argument(
-        "--limit", type=int, help="Refresh only the first N published English articles"
+        "--limit",
+        type=int,
+        metavar="N",
+        help="Sync YouTube plus the lowest article IDs, up to N total (ARTICLE_LIMIT, default 30)",
+    )
+    scope.add_argument(
+        "--all",
+        action="store_true",
+        help="Sync the full corpus regardless of ARTICLE_LIMIT",
     )
     args = parser.parse_args(argv)
-    if any(value is not None and value <= 0 for value in (args.article_id, args.limit)):
-        parser.error("--article-id and --limit must be positive")
+    if args.article_id is not None and args.article_id <= 0:
+        parser.error("--article-id must be positive")
+    if args.article_id is None and not args.all and args.limit is None:
+        value = os.environ.get("ARTICLE_LIMIT", "").strip() or str(MIN_ARTICLES)
+        if value.lower() != "all":
+            try:
+                args.limit = int(value)
+            except ValueError:
+                parser.error("ARTICLE_LIMIT must be a positive integer or 'all'")
+    if args.limit is not None and args.limit <= 0:
+        parser.error("--limit and ARTICLE_LIMIT must be positive")
     started = time.monotonic()
     report = RunReport(dry_run=args.dry_run)
     key = os.environ.get("API_KEY", "").strip()
@@ -114,6 +106,7 @@ def main(argv: list[str] | None = None) -> int:
             report.error = stage
 
     summary = report.summary()
+    summary["article_limit"] = 1 if args.article_id is not None else args.limit
     summary["timestamp"] = datetime.now(UTC).isoformat()
     summary["duration_seconds"] = round(time.monotonic() - started, 3)
     output = json.dumps(summary, indent=2, sort_keys=True)
