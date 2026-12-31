@@ -4,7 +4,14 @@ from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
 from time import monotonic
 
-from gemini_store import SDK_ERRORS, AmbiguousStore, GeminiStore, IndexingFailed
+import diagnostics
+from gemini_store import (
+    SDK_ERRORS,
+    AmbiguousStore,
+    GeminiStore,
+    IndexingFailed,
+    IndexingTimeout,
+)
 from metadata import MetadataError, parse_metadata
 from scraper import ScrapeStatus
 from sync import Action, LocalArticle, build_sync_plan
@@ -75,30 +82,60 @@ def _upload_batches(store, articles, uploads, report):
     results = {str(a.outcome.article_id): a.result for a in articles}
     receipts = {}
     failed, uncertain = set(), set()
+    started = monotonic()
+    attempted = 0
     for start in range(0, len(uploads), BATCH_SIZE):
         batch = []
         for meta in uploads[start : start + BATCH_SIZE]:
             chunk = results[meta.article_id].chunks[int(meta.chunk_index)]
+            attempted += 1
+            sent = monotonic()
             try:
                 operation = store.upload(meta, chunk.text)
-            except SDK_ERRORS:
+            except SDK_ERRORS as exc:
                 # A timeout can occur after acceptance. Finish polling outstanding
                 # operations and let the next run reconcile any unconfirmed writes.
                 uncertain.add(meta.article_id)
                 report.error = "upload_unconfirmed"
+                diagnostics.failure(
+                    report.error, exc, meta=meta, upload_seconds=monotonic() - sent
+                )
                 break
-            batch.append((meta, operation, monotonic() + store.timeout))
-        for meta, operation, deadline in batch:
+            batch.append((meta, operation, monotonic()))
+        for meta, operation, submitted in batch:
             try:
-                receipts[meta] = store.wait(operation, deadline=deadline)
-            except IndexingFailed:
-                failed.add(meta.article_id)
-            except SDK_ERRORS:
-                uncertain.add(meta.article_id)
-                report.error = report.error or "indexing_unconfirmed"
+                receipts[meta] = store.wait(
+                    operation, deadline=submitted + store.timeout
+                )
+            except SDK_ERRORS as exc:
+                if isinstance(exc, IndexingFailed):
+                    failed.add(meta.article_id)
+                    event, state = "indexing_failed", "FAILED"
+                else:
+                    uncertain.add(meta.article_id)
+                    event = "indexing_unconfirmed"
+                    state = "PENDING" if isinstance(exc, IndexingTimeout) else "UNKNOWN"
+                    report.error = report.error or event
+                diagnostics.failure(
+                    event,
+                    exc,
+                    meta=meta,
+                    operation=operation,
+                    state=state,
+                    indexing_seconds=monotonic() - submitted,
+                    timeout_seconds=store.timeout,
+                )
+        diagnostics.batch_progress(
+            batch=start // BATCH_SIZE + 1,
+            total=len(uploads),
+            attempted=attempted,
+            completed=len(receipts),
+            elapsed=monotonic() - started,
+            stopped=bool(uncertain or failed),
+        )
         if uncertain or failed:
             break
-    return receipts, failed, uncertain
+    return receipts, failed, uncertain, attempted
 
 
 def execute_sync(
@@ -129,14 +166,16 @@ def execute_sync(
         report.blocked = len(articles)
         report.error = "ambiguous_store"
         return report
-    except SDK_ERRORS:
+    except SDK_ERRORS as exc:
         report.error = "store_selection_failed"
+        diagnostics.failure(report.error, exc)
         return report
 
     try:
         initial = store.inventory()
-    except SDK_ERRORS:
+    except SDK_ERRORS as exc:
         report.error = "initial_inventory_failed"
+        diagnostics.failure(report.error, exc)
         return report
     plan = build_sync_plan(articles, initial)
     report.planned_articles = dict(Counter(d.action.value for d in plan.decisions))
@@ -154,13 +193,16 @@ def execute_sync(
         for d in plan.decisions
         if d.action in {Action.ADD, Action.UPDATE, Action.REPAIR}
     }
-    receipts, failed, uncertain = _upload_batches(store, articles, plan.uploads, report)
+    receipts, failed, uncertain, attempted = _upload_batches(
+        store, articles, plan.uploads, report
+    )
     uncertain.update(m.article_id for m in plan.uploads if m not in receipts)
 
     try:
         refreshed = store.inventory()
-    except SDK_ERRORS:
+    except SDK_ERRORS as exc:
         report.error = "verification_inventory_failed"
+        diagnostics.failure(report.error, exc)
         report.failed = len(failed)
         report.pending += len(work) - len(failed)
         return report
@@ -178,7 +220,11 @@ def execute_sync(
     after = _managed(refreshed)
     by_name = {doc.name: doc for doc in refreshed}
     active = defaultdict(list)
+    # Observations for attempted but unverified uploads never authorize cleanup.
+    unconfirmed = {m: [] for m in plan.uploads[:attempted]}
     for name, meta in after.items():
+        if meta in unconfirmed:
+            unconfirmed[meta].append(by_name[name].state.removeprefix("STATE_"))
         if (
             name not in existing_names
             and by_name[name].state.removeprefix("STATE_") == "ACTIVE"
@@ -188,10 +234,13 @@ def execute_sync(
         matches = active[meta]
         if (name and name in matches) or (not name and len(matches) == 1):
             report.files_indexed_this_run += 1
+            del unconfirmed[meta]
         elif name in by_name and by_name[name].state.removeprefix("STATE_") == "FAILED":
             failed.add(meta.article_id)
         else:
             uncertain.add(meta.article_id)
+    for meta, states in unconfirmed.items():
+        diagnostics.observed(meta, states)
 
     # Never act on new work discovered by the second listing. Require both a
     # complete ACTIVE set and a verified receipt for every upload in this run.
@@ -236,8 +285,9 @@ def execute_sync(
         for name in cleanup[article_id]:
             try:
                 store.delete(by_name[name])
-            except SDK_ERRORS:
+            except SDK_ERRORS as exc:
                 report.error = "cleanup_unconfirmed"
+                diagnostics.failure(report.error, exc, meta=after[name])
                 report.failed += 1
                 break
             report.documents_deleted += 1

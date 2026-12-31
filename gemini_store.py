@@ -36,6 +36,17 @@ class AmbiguousStore(RuntimeError):
 class IndexingFailed(RuntimeError):
     """The provider explicitly reported a failed operation."""
 
+    def __init__(self, operation_error):
+        super().__init__("provider rejected indexing")
+        code = (
+            operation_error.get("code") if isinstance(operation_error, dict) else None
+        )
+        self.operation_code = code if type(code) is int else None
+
+
+class IndexingTimeout(TimeoutError):
+    """The application polling deadline elapsed, independently of HTTP timeouts."""
+
 
 def make_client(api_key: str) -> genai.Client:
     if not api_key.strip():
@@ -160,17 +171,17 @@ class GeminiStore:
         while not operation.done:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError("indexing still pending")
+                raise IndexingTimeout("indexing still pending")
             time.sleep(min(2, remaining))
             remaining_ms = int((deadline - time.monotonic()) * 1000)
             if remaining_ms <= 0:
-                raise TimeoutError("indexing still pending")
+                raise IndexingTimeout("indexing still pending")
             operation = self.client.operations.get(
                 operation,
                 config={"http_options": {"timeout": min(REQUEST_MS, remaining_ms)}},
             )
         if operation.error is not None:
-            raise IndexingFailed("provider rejected indexing")
+            raise IndexingFailed(operation.error)
         response = operation.response
         if response and response.parent and response.parent != self.name:
             raise ValueError("unexpected upload parent")

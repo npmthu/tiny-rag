@@ -259,7 +259,13 @@ def test_transport_error_is_sanitized_and_not_retried(pilot, capsys):
     )
     assert main.main(["--article-id", "1"]) == 1
     output = main.REPORT.read_text()
-    assert "synthetic-secret" not in output + capsys.readouterr().out
+    captured = capsys.readouterr()
+    assert "synthetic-secret" not in output + captured.out + captured.err
+    assert json.loads(captured.out) == json.loads(output)
+    event = json.loads(captured.err.splitlines()[0])
+    assert event["event"] == "upload_unconfirmed"
+    assert event["error_type"] == "ReadTimeout"
+    assert event["http_status"] is None and event["operation_name"] is None
     assert json.loads(output)["pending"] == 1
     stores.upload_to_file_search_store.assert_called_once()
     stores.documents.delete.assert_not_called()

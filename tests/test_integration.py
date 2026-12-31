@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, Mock
 
 import httpx
 import pytest
-from google.genai import pagers, types
+from google.genai import errors, pagers, types
 
 import main
 from chunker import chunk_article
@@ -259,6 +259,107 @@ def test_uncertain_write_is_never_retried_and_reconciles_on_next_run(client):
     stores.documents.delete.assert_called_once_with(
         name=old.name, config={"force": True}
     )
+
+
+def test_interrupted_batch_logs_attempts_and_remote_acceptance(client, capsys):
+    articles = [article(i) for i in range(100, 110)]
+    stores = client.file_search_stores
+    stores.documents.list.side_effect = [
+        pages([]),
+        pages([document(articles[0]), document(articles[1], "accepted")]),
+    ]
+    stores.upload_to_file_search_store.side_effect = [
+        operation(),
+        errors.ClientError(
+            429, {"error": {"message": "private data", "status": "RESOURCE_EXHAUSTED"}}
+        ),
+    ]
+    report = execute_sync(client, articles)
+    assert report.error == "upload_unconfirmed"
+    assert report.files_indexed_this_run == 1 and report.pending == 9
+    assert stores.upload_to_file_search_store.call_count == 2
+    stores.documents.delete.assert_not_called()
+    stderr = capsys.readouterr().err
+    assert "private data" not in stderr
+    error, progress, observation = map(json.loads, stderr.splitlines())
+    assert error["event"] == "upload_unconfirmed"
+    assert error["article_id"] == "101" and error["chunk_index"] == 0
+    assert error["http_status"] == 429 and error["retry_count"] == 0
+    assert error["provider_status"] == "RESOURCE_EXHAUSTED"
+    assert error["elapsed_upload_seconds"] >= 0
+    assert error["elapsed_indexing_seconds"] is None
+    assert progress["completed_uploads"] == 1
+    assert progress["attempted_uploads"] == 2
+    assert progress["unattempted_uploads"] == 8
+    assert progress["remaining_uploads"] == 9
+    assert progress["stopped"] and progress["estimated_completion_utc"] is None
+    assert observation["event"] == "inventory_observation"
+    assert observation["article_id"] == "101"
+    assert observation["provider_state"] == "ACTIVE"
+
+
+def test_upload_error_does_not_hide_poll_timeout(client, capsys):
+    stores = client.file_search_stores
+    stores.documents.list.side_effect = [pages([]), pages([])]
+    stores.upload_to_file_search_store.side_effect = [
+        operation(done=False),
+        httpx.ReadTimeout("private data"),
+    ]
+    report = execute_sync(client, [article(), article(2)], timeout=0)
+    assert report.error == "upload_unconfirmed"
+    upload, poll, progress, *_ = map(json.loads, capsys.readouterr().err.splitlines())
+    assert upload["error_type"] == "ReadTimeout"
+    assert poll["error_type"] == "IndexingTimeout"
+    assert poll["article_id"] == "1" and poll["event"] == "indexing_unconfirmed"
+    assert poll["provider_state"] == "PENDING" and poll["timeout_seconds"] == 0
+    assert poll["operation_name"] == STORE + "/upload/operations/test"
+    assert poll["elapsed_indexing_seconds"] >= 0
+    assert progress["completed_uploads"] == 0 and progress["eta_seconds"] is None
+
+
+def test_operation_failure_only_logs_safe_fields(client, capsys):
+    stores = client.file_search_stores
+    stores.documents.list.side_effect = [pages([]), pages([])]
+    failed = operation(error={"code": 13, "message": "private"})
+    failed.name += "?key=private"
+    stores.upload_to_file_search_store.return_value = failed
+    assert execute_sync(client, [article()]).failed == 1
+    stderr = capsys.readouterr().err
+    assert "private" not in stderr
+    event = json.loads(stderr.splitlines()[0])
+    assert event["operation_name"] is None and event["http_status"] is None
+    assert event["operation_error_code"] == 13
+    assert event["provider_state"] == "FAILED"
+
+
+def test_progress_after_each_batch_including_final_partial_batch(
+    client, capsys, monkeypatch
+):
+    stores = client.file_search_stores
+    articles = [article(i) for i in range(100, 110)]
+    stores.documents.list.side_effect = [
+        pages([]),
+        pages([document(a, str(a.outcome.article_id)) for a in articles]),
+    ]
+    elapsed = 0
+    monkeypatch.setattr("executor.monotonic", lambda: elapsed)
+
+    def upload(**kwargs):
+        nonlocal elapsed
+        elapsed += 2
+        return operation(kwargs["config"].display_name.split("-")[0])
+
+    stores.upload_to_file_search_store.side_effect = upload
+    report = execute_sync(client, articles)
+    assert report.complete and report.files_indexed_this_run == 10
+    first, last = map(json.loads, capsys.readouterr().err.splitlines())
+    assert first["event"] == last["event"] == "batch_progress"
+    assert first["batch"] == 1 and first["completed_uploads"] == 8
+    assert first["remaining_uploads"] == 2 and first["uploads_per_minute"] == 30
+    assert first["eta_seconds"] == 4 and first["estimated_completion_utc"]
+    assert last["batch"] == 2 and last["completed_uploads"] == 10
+    assert last["remaining_uploads"] == last["eta_seconds"] == 0
+    assert stores.documents.list.call_count == 2
 
 
 def test_verification_pagination_failure_cannot_authorize_cleanup(client):
